@@ -176,18 +176,19 @@ def _hard_delete_disabled_tokens(retention_days: int) -> int:
     retention grace period is counting from. ``last_seen_at`` is older by
     definition and would delete the row early.
 
+    One bulk ``DELETE``, deliberately not ``frappe.delete_doc`` per row. Each
+    ``delete_doc`` queues a ``delete_dynamic_links`` job after commit and writes
+    a ``Deleted`` feed Comment. At 5000 rows a run that pushed 5000 jobs onto
+    ``default`` the moment this job committed — past Frappe's 550-job ceiling,
+    so every other ``frappe.enqueue`` on the site raised ``QueueOverloaded``
+    until the workers drained them (production, 2026-12-06/07) — and grew
+    ``tabComment`` by 5000 rows a night. ``User Device`` has nothing those
+    steps would clean: no attachments, passwords, versions, child tables or
+    links to it. The bulk delete also leaves no ``Deleted Document`` blob.
 
-    ``delete_permanently=True`` is what makes this actually reclaim space:
-    without it ``frappe.delete_doc`` copies every row into ``tabDeleted
-    Document`` as a full JSON blob, which has no default retention — the job
-    would relocate the table rather than prune it. Device rows carry no
-    attachments and are re-registered by the client on next launch, so there
-    is nothing to restore.
-
-    The ``on_trash`` hook already invalidates the per-user device cache row by
-    row; the pass below repeats it once per user *after* the deletes so a
-    concurrent read can't repopulate the cache with a row that is about to
-    disappear.
+    A bulk delete fires no ``on_trash``, so both subject caches — ``user`` and
+    ``guest_id`` — are invalidated here, once per distinct pair, after the
+    delete so a concurrent read can't repopulate them with a deleted row.
 
     Capped at ``_MAX_ROWS_PER_RUN``, oldest first.
     """
@@ -195,27 +196,23 @@ def _hard_delete_disabled_tokens(retention_days: int) -> int:
     candidates = frappe.get_all(
         "User Device",
         filters={"enabled": 0, "modified": ["<", cutoff]},
-        fields=["name", "user"],
+        fields=["name", "user", "guest_id"],
         order_by="modified asc",
         limit=_MAX_ROWS_PER_RUN,
     )
     if not candidates:
         return 0
 
-    affected_users: set[str] = set()
-    for row in candidates:
-        frappe.delete_doc(
-            "User Device",
-            row["name"],
-            ignore_permissions=True,
-            force=True,
-            delete_permanently=True,
-        )
-        if row.get("user"):
-            affected_users.add(row["user"])
+    frappe.db.delete(
+        "User Device", {"name": ("in", [row["name"] for row in candidates])}
+    )
 
-    for user in affected_users:
+    subjects: set[tuple[str | None, str | None]] = {
+        (row.get("user"), row.get("guest_id")) for row in candidates
+    }
+    for user, guest_id in subjects:
         invalidate_user_devices_cache(user)
+        invalidate_guest_devices_cache(guest_id)
 
     return len(candidates)
 

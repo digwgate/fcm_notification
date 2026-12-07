@@ -11,6 +11,8 @@ Covers:
   the documented defaults *with the sweep on*.
 - The soft-disable pass issues one bulk UPDATE and invalidates the device
   cache once per distinct user.
+- The hard-delete pass is one bulk DELETE: no queued job, no ``Deleted``
+  feed Comment, and both the user and the guest cache invalidated.
 - Counts logged via ``frappe.logger().info`` in the documented format.
 
 Each test seeds + cleans up its own ``User Device`` rows. Historical
@@ -213,6 +215,62 @@ class TestTokenSweep(IntegrationTestCase):
                 {"deleted_doctype": "User Device", "deleted_name": name},
             ),
             "Hard-deleted devices must not leave a Deleted Document blob behind.",
+        )
+
+    def test_hard_delete_queues_no_jobs_and_writes_no_feed_comment(self):
+        """Per-row ``delete_doc`` queued one ``delete_dynamic_links`` job and one
+        ``Deleted`` Comment per row; at 5000 rows the jobs landed on ``default``
+        at commit and overflowed it (``QueueOverloaded`` for every other
+        enqueue on production, 2026-12-06/07). The pass must do neither.
+        """
+        names = [
+            _insert_user_device(f"no-jobs-{i}", enabled=False, days_ago=60)
+            for i in range(3)
+        ]
+        feed = {"comment_type": "Deleted", "reference_doctype": "User Device"}
+        comments_before = frappe.db.count("Comment", feed)
+
+        with mock.patch("frappe.enqueue") as mock_enqueue:
+            result = token_sweep._hard_delete_disabled_tokens(30)
+
+        self.assertGreaterEqual(result, 3)
+        for name in names:
+            self.assertFalse(frappe.db.exists("User Device", name))
+        self.assertEqual(
+            mock_enqueue.call_count, 0, "the hard-delete pass must not queue any job"
+        )
+        self.assertEqual(
+            frappe.db.count("Comment", feed),
+            comments_before,
+            "the hard-delete pass wrote a Deleted feed Comment per row",
+        )
+
+    def test_hard_delete_invalidates_the_guest_cache(self):
+        """A bulk delete fires no ``on_trash``, so the pass itself must drop the
+        guest cache; otherwise ``get_devices(guest_id=...)`` keeps serving a
+        deleted row from cache.
+
+        The row is cached while enabled, then disabled with ``db.set_value``
+        (no hooks, so the cached list still holds it) and back-dated past
+        retention — a cache the delete must clear.
+        """
+        guest_id = "sweep-guest-hard"
+        name = _insert_guest_device("guest-hard", guest_id=guest_id, days_ago=0)
+        self.assertEqual(len(device_registry.get_devices(guest_id=guest_id)), 1)
+        frappe.db.set_value(
+            "User Device",
+            name,
+            {"enabled": 0, "modified": add_to_date(now_datetime(), days=-60)},
+            update_modified=False,
+        )
+
+        token_sweep._hard_delete_disabled_tokens(30)
+
+        self.assertFalse(frappe.db.exists("User Device", name))
+        self.assertEqual(
+            device_registry.get_devices(guest_id=guest_id),
+            [],
+            "a hard-deleted guest device stayed in the guest cache",
         )
 
     def test_each_pass_is_capped_per_run(self):

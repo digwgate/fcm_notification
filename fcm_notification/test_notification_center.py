@@ -107,6 +107,7 @@ def install_link_search_query(monkeypatch, rows):
 
 
 def install_permissions(monkeypatch):
+    monkeypatch.setattr(notification_center, "_page_roles", lambda: ["System Manager"])
     monkeypatch.setattr(notification_center.frappe, "only_for", lambda role: None)
     monkeypatch.setattr(
         notification_center.frappe,
@@ -287,6 +288,7 @@ def test_enabled_user_link_query_uses_bounded_distinct_database_search(monkeypat
         "only_for",
         lambda role: required_roles.append(role),
     )
+    monkeypatch.setattr(notification_center, "_page_roles", lambda: ["System Manager"])
     query = install_link_search_query(
         monkeypatch,
         [
@@ -318,7 +320,7 @@ def test_enabled_user_link_query_uses_bounded_distinct_database_search(monkeypat
         ("ada@example.com", "Ada Lovelace", "ada@example.com"),
         ("grace@example.com", "Grace Hopper", "grace@example.com"),
     ]
-    assert required_roles == ["System Manager"]
+    assert required_roles == [["System Manager"]]
     assert query.operations == [
         ("join", "User Device"),
         ("on", "User Device.user = User.name"),
@@ -998,3 +1000,37 @@ def test_send_notification_center_requires_a_target(monkeypatch):
 
     with pytest.raises(ValueError, match="Select at least one"):
         notification_center.send_notification_center(title="Title", body="Body")
+
+
+def test_page_roles_join_system_manager_page_roles_and_custom_roles(monkeypatch):
+    from frappe.core.doctype.custom_role import custom_role
+
+    calls = []
+
+    def get_all(doctype, filters=None, pluck=None):
+        calls.append((doctype, filters, pluck))
+        return ["System Manager", "Ops Lead"]
+
+    monkeypatch.setattr(notification_center.frappe, "get_all", get_all)
+    monkeypatch.setattr(
+        custom_role,
+        "get_custom_allowed_roles",
+        lambda field, name: ["Qnina Management"] if (field, name) == ("page", "notification-center") else [],
+    )
+
+    assert notification_center._page_roles() == ["Ops Lead", "Qnina Management", "System Manager"]
+    assert calls == [("Has Role", {"parent": "notification-center", "parenttype": "Page"}, "role")]
+
+
+def test_every_endpoint_requires_page_access(monkeypatch):
+    seen = []
+    monkeypatch.setattr(notification_center, "_page_roles", lambda: ["System Manager", "Qnina Management"])
+
+    def only_for(roles):
+        seen.append(roles)
+        raise notification_center.frappe.PermissionError
+
+    monkeypatch.setattr(notification_center.frappe, "only_for", only_for)
+    with pytest.raises(notification_center.frappe.PermissionError):
+        notification_center.get_role_options()
+    assert seen == [["System Manager", "Qnina Management"]]

@@ -13,6 +13,7 @@ from fcm_notification.send_notification import (
 PLATFORMS = {"android": "Android", "ios": "IOS"}
 DEFAULT_NOTIFICATION_TYPE = "Alert"
 SETTINGS_DOCTYPE = "FCM Notification Settings"
+PAGE_NAME = "notification-center"
 EXCLUDED_ROLES = {"Guest", "Administrator"}
 REFERENCE_FIELD_TYPES = {
     "Currency",
@@ -49,8 +50,19 @@ STANDARD_REFERENCE_FIELDS = (
 )
 
 
-def _require_system_manager():
-    frappe.only_for("System Manager")
+def _page_roles() -> List[str]:
+    """Roles that may open the Notification Center page: System Manager, the
+    page's own roles and any Custom Role a site or another app adds for it."""
+    from frappe.core.doctype.custom_role.custom_role import get_custom_allowed_roles
+
+    roles = frappe.get_all(
+        "Has Role", filters={"parent": PAGE_NAME, "parenttype": "Page"}, pluck="role"
+    )
+    return sorted({"System Manager", *roles, *get_custom_allowed_roles("page", PAGE_NAME)})
+
+
+def _require_page_access():
+    frappe.only_for(_page_roles())
 
 
 def _get_session_user() -> str:
@@ -344,7 +356,7 @@ def _public_recipient_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
 
 @frappe.whitelist()
 def get_recipients(roles=None, user_groups=None, users=None, platform=None):
-    _require_system_manager()
+    _require_page_access()
     return _public_recipient_summary(
         _collect_recipients(
             roles=roles,
@@ -357,7 +369,7 @@ def get_recipients(roles=None, user_groups=None, users=None, platform=None):
 
 @frappe.whitelist()
 def get_enabled_user_options(txt="", platform=None, limit=20):
-    _require_system_manager()
+    _require_page_access()
     platform = _normalize_platform(platform)
     devices = _get_enabled_device_rows(platform)
     device_users = {device["user"] for device in devices}
@@ -399,7 +411,7 @@ def get_enabled_user_link_query(
     **kwargs,
 ):
     """Return enabled users with eligible FCM devices for native Link search."""
-    _require_system_manager()
+    _require_page_access()
 
     filters = filters or {}
     platform = _normalize_platform(filters.get("platform"))
@@ -437,7 +449,7 @@ def get_enabled_user_link_query(
 
 @frappe.whitelist()
 def get_role_options(txt="", limit=20):
-    _require_system_manager()
+    _require_page_access()
     applicable_roles = sorted(_get_applicable_roles())
     if not applicable_roles:
         return []
@@ -460,7 +472,7 @@ def get_role_options(txt="", limit=20):
 
 @frappe.whitelist()
 def get_user_group_options(txt="", limit=20):
-    _require_system_manager()
+    _require_page_access()
     filters = {}
     if txt:
         filters["name"] = ["like", f"%{txt}%"]
@@ -539,7 +551,7 @@ def _get_reference_doctype_rows(txt="", limit=20, start=0):
 
 @frappe.whitelist()
 def get_reference_doctype_options(txt="", limit=20):
-    _require_system_manager()
+    _require_page_access()
     return [
         {"value": row["name"], "label": row["name"], "description": ""}
         for row in _get_reference_doctype_rows(txt=txt, limit=limit)
@@ -549,7 +561,7 @@ def get_reference_doctype_options(txt="", limit=20):
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def get_reference_doctype_query(doctype, txt, searchfield, start, page_len, filters):
-    _require_system_manager()
+    _require_page_access()
     return [
         (row["name"],)
         for row in _get_reference_doctype_rows(
@@ -562,7 +574,7 @@ def get_reference_doctype_query(doctype, txt, searchfield, start, page_len, filt
 
 @frappe.whitelist()
 def get_reference_fields(doctype=None, docname=None, txt="", limit=50):
-    _require_system_manager()
+    _require_page_access()
     if not doctype:
         return {"doctype": "", "docname": "", "fields": []}
     _validate_reference_doctype(doctype)
@@ -689,7 +701,7 @@ def _validate_notification_content(title, body):
 
 @frappe.whitelist()
 def preview_notification(title="", body="", doctype=None, docname=None):
-    _require_system_manager()
+    _require_page_access()
     rendered_title, rendered_body = _render_notification_content(
         title=title,
         body=body,
@@ -701,7 +713,7 @@ def preview_notification(title="", body="", doctype=None, docname=None):
 
 @frappe.whitelist()
 def get_message_template(template_type=None, template_name=None):
-    _require_system_manager()
+    _require_page_access()
     if not (template_type and template_name):
         return {"title": "", "body": ""}
 
@@ -767,7 +779,7 @@ def send_notification_center(
     notification_type=DEFAULT_NOTIFICATION_TYPE,
     data=None,
 ):
-    _require_system_manager()
+    _require_page_access()
 
     if not title:
         frappe.throw("Title is required.")
